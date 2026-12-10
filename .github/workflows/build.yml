@@ -18,10 +18,16 @@ jobs:
           git tag | tail -5
           git checkout v2.2.0
           git submodule update --init --recursive
+      - name: Install protoc 3.20.3
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/protocolbuffers/protobuf/releases/download/v3.20.3/protoc-3.20.3-win64.zip -OutFile protoc.zip
+          Expand-Archive protoc.zip -DestinationPath "$env:RUNNER_TEMP\protoc"
+          Add-Content $env:GITHUB_PATH "$env:RUNNER_TEMP\protoc\bin"
       - name: OpenSSL (static)
         run: vcpkg install openssl:x64-windows-static
       - name: Configure
-        run: cmake -S . -B build -A x64 -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static
+        run: cmake -S . -B build -A x64 -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DPROTOBUF_PROTOC_EXECUTABLE="$env:RUNNER_TEMP/protoc/bin/protoc.exe"
       - name: Build
         run: cmake --build build --config Release --target ps4web
       - uses: actions/upload-artifact@v4
