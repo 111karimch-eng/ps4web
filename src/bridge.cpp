@@ -77,7 +77,7 @@ bool Bridge::start(const std::string& host, const uint8_t registKey[16], const u
   ci.host = host.c_str();
   memcpy(ci.regist_key, registKey, 16);
   memcpy(ci.morning, morning, 16);
-  chiaki_connect_video_profile_preset(&ci.video_profile, CHIAKI_VIDEO_RESOLUTION_PRESET_360p, CHIAKI_VIDEO_FPS_PRESET_30);
+  chiaki_connect_video_profile_preset(&ci.video_profile, CHIAKI_VIDEO_RESOLUTION_PRESET_540p, CHIAKI_VIDEO_FPS_PRESET_30);
   ci.video_profile_auto_downgrade = true;
   ChiakiErrorCode e = chiaki_session_init(&p->session, &ci, &p->log);
   if (e != CHIAKI_ERR_SUCCESS) { err = std::string("session_init: ") + chiaki_error_string(e); return false; }
