@@ -10,7 +10,14 @@ jobs:
       - name: Python deps for Chiaki's protobuf step
         run: pip install protobuf==3.20.3 grpcio-tools==1.48.2
       - name: Fetch Chiaki v2.2.0 (with submodules)
-        run: git clone --recursive --branch v2.2.0 https://github.com/thestr4ng3r/chiaki.git third_party/chiaki
+        shell: bash
+        run: |
+          set -e
+          git clone https://git.sr.ht/~thestr4ng3r/chiaki third_party/chiaki
+          cd third_party/chiaki
+          git tag | tail -5
+          git checkout v2.2.0
+          git submodule update --init --recursive
       - name: OpenSSL (static)
         run: vcpkg install openssl:x64-windows-static
       - name: Configure
