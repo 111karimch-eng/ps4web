@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Written against Chiaki v2.2.0's public C API from memory; NOT yet compiled.
 // If the compiler rejects a signature, fix it HERE (only this file touches Chiaki).
 #include "bridge.h"
 #include <condition_variable>
@@ -15,16 +14,17 @@ extern "C" {
 #include <chiaki/controller.h>
 }
 
-struct Bridge::Impl {
+struct State {  // file-level so the C callbacks can use it
   ChiakiLog log;
   ChiakiSession session;
   bool active = false;
   BridgeCallbacks cb;
   std::mutex m;
 };
+struct Bridge::Impl : State {};
 
 static void eventCb(ChiakiEvent* ev, void* u) {
-  auto* p = static_cast<Bridge::Impl*>(u);
+  auto* p = static_cast<State*>(u);
   if (!p->cb.onState) return;
   switch (ev->type) {
     case CHIAKI_EVENT_CONNECTED: p->cb.onState("connected", "Streaming"); break;
@@ -36,17 +36,27 @@ static void eventCb(ChiakiEvent* ev, void* u) {
     default: break;
   }
 }
-static bool videoCb(uint8_t* buf, size_t size, int32_t /*framesLost*/, bool /*recovered*/, void* u) {
-  auto* p = static_cast<Bridge::Impl*>(u);
+static bool videoCb3(uint8_t* buf, size_t size, void* u) {
+  auto* p = static_cast<State*>(u);
   if (p->cb.onVideo) p->cb.onVideo(buf, size);
   return true;
 }
+static bool videoCb5(uint8_t* buf, size_t size, int32_t /*framesLost*/, bool /*recovered*/, void* u) {
+  return videoCb3(buf, size, u);
+}
+// Converts to whichever callback type this Chiaki version declares.
+struct VideoCbPick {
+  using V3 = bool (*)(uint8_t*, size_t, void*);
+  using V5 = bool (*)(uint8_t*, size_t, int32_t, bool, void*);
+  operator V3() const { return videoCb3; }
+  operator V5() const { return videoCb5; }
+};
 static void audioHeaderCb(ChiakiAudioHeader* h, void* u) {
-  auto* p = static_cast<Bridge::Impl*>(u);
+  auto* p = static_cast<State*>(u);
   if (p->cb.onAudioHeader) p->cb.onAudioHeader(h->channels, h->rate, h->frame_size);
 }
 static void audioFrameCb(uint8_t* buf, size_t size, void* u) {
-  auto* p = static_cast<Bridge::Impl*>(u);
+  auto* p = static_cast<State*>(u);
   if (p->cb.onAudio) p->cb.onAudio(buf, size);
 }
 
@@ -71,10 +81,11 @@ bool Bridge::start(const std::string& host, const uint8_t registKey[16], const u
   ci.video_profile_auto_downgrade = true;
   ChiakiErrorCode e = chiaki_session_init(&p->session, &ci, &p->log);
   if (e != CHIAKI_ERR_SUCCESS) { err = std::string("session_init: ") + chiaki_error_string(e); return false; }
-  chiaki_session_set_event_cb(&p->session, eventCb, p);
-  chiaki_session_set_video_sample_cb(&p->session, videoCb, p);
+  State* ud = static_cast<State*>(p);
+  chiaki_session_set_event_cb(&p->session, eventCb, ud);
+  chiaki_session_set_video_sample_cb(&p->session, VideoCbPick{}, ud);
   ChiakiAudioSink sink; memset(&sink, 0, sizeof sink);
-  sink.user = p; sink.header_cb = audioHeaderCb; sink.frame_cb = audioFrameCb;
+  sink.user = ud; sink.header_cb = audioHeaderCb; sink.frame_cb = audioFrameCb;
   chiaki_session_set_audio_sink(&p->session, &sink);
   e = chiaki_session_start(&p->session);
   if (e != CHIAKI_ERR_SUCCESS) { chiaki_session_fini(&p->session); err = std::string("session_start: ") + chiaki_error_string(e); return false; }
