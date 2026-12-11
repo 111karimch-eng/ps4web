@@ -62,7 +62,7 @@ static void audioFrameCb(uint8_t* buf, size_t size, void* u) {
 
 Bridge::Bridge() : p(new Impl) {
   chiaki_lib_init();
-  chiaki_log_init(&p->log, CHIAKI_LOG_ALL & ~CHIAKI_LOG_VERBOSE, chiaki_log_cb_print, nullptr);
+  chiaki_log_init(&p->log, CHIAKI_LOG_INFO | CHIAKI_LOG_ERROR, chiaki_log_cb_print, nullptr);  // per-frame console logging slows the Windows console and stalls the stream
 }
 Bridge::~Bridge() { stop(); delete p; }
 void Bridge::setCallbacks(BridgeCallbacks cb) { p->cb = std::move(cb); }
