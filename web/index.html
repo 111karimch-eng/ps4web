@@ -62,8 +62,8 @@
 const $ = id => document.getElementById(id);
 const cv = $("cv"), ctx2d = cv.getContext("2d", { alpha: false, desynchronized: true });
 let ws, vdec, adec, ac, nextAudio = 0, cfgCodec = "", cfgKey = "", sps = null, pps = null, hwPref = "prefer-software", needKey = true, needKeyAt = 0, connected = false, lastRecover = 0, vts = 0, ats = 0, audioFrameUs = 10000;
-const st = { fps: 0, fpsCount: 0, kbps: 0, bytes: 0, dropped: 0, res: "-", lastMsg: "", audio: "-", inFrames: 0, keys: 0, decoded: 0, err: "" };
-let pending = null;
+const st = { fps: 0, fpsCount: 0, kbps: 0, bytes: 0, dropped: 0, res: "-", lastMsg: "", audio: "-", inFrames: 0, keys: 0, decoded: 0, err: "", maxGap: 0 };
+const frames = []; let lastOut = 0;
 
 function setStatus(state, text) {
   $("status").textContent = text;
@@ -83,7 +83,7 @@ if (!("VideoDecoder" in window) || !("AudioDecoder" in window)) {
 function resetDecoders() {
   try { vdec && vdec.state !== "closed" && vdec.close(); } catch (e) {}
   try { adec && adec.state !== "closed" && adec.close(); } catch (e) {}
-  vdec = adec = null; cfgCodec = ""; cfgKey = ""; sps = pps = null; needKey = true; needKeyAt = Date.now(); vts = ats = 0;
+  vdec = adec = null; aAcc = []; aAccN = 0; while (frames.length) frames.shift().close(); lastOut = 0; cfgCodec = ""; cfgKey = ""; sps = pps = null; needKey = true; needKeyAt = Date.now(); vts = ats = 0;
   st.inFrames = st.keys = st.decoded = 0;
 }
 // Build the "avcC" decoder description from the SPS/PPS the PS4 sends (works on every Chromium browser).
@@ -97,7 +97,7 @@ function makeAvcC(s, p) {
 function initVideo(codec, desc) {
   try { vdec && vdec.state !== "closed" && vdec.close(); } catch (e) {}
   vdec = new VideoDecoder({
-    output: f => { st.decoded++; if (pending) { pending.close(); st.dropped++; } pending = f; st.fpsCount++; },
+    output: f => { st.decoded++; st.fpsCount++; const t = performance.now(); if (lastOut) st.maxGap = Math.max(st.maxGap, Math.round(t - lastOut)); lastOut = t; frames.push(f); },
     error: e => {
       st.lastMsg = "video decoder: " + e.message; st.err = e.message;
       if (hwPref === "prefer-software" && st.decoded === 0) hwPref = "no-preference"; else if (st.decoded === 0) hwPref = "prefer-software";
@@ -112,14 +112,20 @@ function initAudio(ch, rate) {
   adec.configure({ codec: "opus", sampleRate: rate, numberOfChannels: ch });
   st.audio = ch + "ch " + rate + "Hz";
 }
-function playAudio(ad) {
+let aAcc = [], aAccN = 0;
+function playAudio(ad) {   // batch ~40 ms of audio per buffer: far fewer nodes than one per 10 ms packet
   if (!ac) { ad.close(); return; }
-  const n = ad.numberOfFrames, ch = ad.numberOfChannels, buf = ac.createBuffer(ch, n, ad.sampleRate), tmp = new Float32Array(n);
-  for (let c = 0; c < ch; c++) { ad.copyTo(tmp, { planeIndex: c, format: "f32-planar" }); buf.copyToChannel(tmp, c); }
+  const n = ad.numberOfFrames, ch = ad.numberOfChannels, rate = ad.sampleRate, planes = [];
+  for (let c = 0; c < ch; c++) { const t = new Float32Array(n); ad.copyTo(t, { planeIndex: c, format: "f32-planar" }); planes.push(t); }
   ad.close();
+  aAcc.push(planes); aAccN += n;
+  if (aAccN < rate * 0.04) return;
+  const buf = ac.createBuffer(ch, aAccN, rate);
+  for (let c = 0; c < ch; c++) { const d = buf.getChannelData(c); let o = 0; for (const p of aAcc) { d.set(p[c], o); o += p[c].length; } }
+  aAcc = []; aAccN = 0;
   const src = ac.createBufferSource(); src.buffer = buf; src.connect(ac.destination);
   const now = ac.currentTime;
-  if (nextAudio < now + 0.01 || nextAudio > now + 0.35) nextAudio = now + 0.08;  // re-sync on underrun/drift
+  if (nextAudio < now + 0.005 || nextAudio > now + 0.3) nextAudio = now + 0.06;   // re-sync on underrun/drift
   src.start(nextAudio); nextAudio += buf.duration;
 }
 
@@ -165,8 +171,9 @@ function onAudio(u8) {
 }
 
 function draw() {
-  if (pending) {
-    const f = pending; pending = null;
+  while (frames.length > 3) { frames.shift().close(); st.dropped++; }   // fell behind: skip to the newest frames to keep latency low
+  if (frames.length) {
+    const f = frames.shift();
     if (cv.width !== f.displayWidth || cv.height !== f.displayHeight) { cv.width = f.displayWidth; cv.height = f.displayHeight; st.res = f.displayWidth + "x" + f.displayHeight; }
     ctx2d.drawImage(f, 0, 0); f.close();
   }
@@ -174,10 +181,11 @@ function draw() {
 }
 requestAnimationFrame(draw);
 setInterval(() => {
-  st.fps = st.fpsCount; st.fpsCount = 0; st.kbps = Math.round(st.bytes * 8 / 1000); st.bytes = 0;
-  $("diag").innerHTML = [["FPS", st.fps], ["Frames in", st.inFrames + " (key " + st.keys + ")"], ["Decoded", st.decoded], ["Decoder", (vdec ? vdec.state : "-") + " / " + hwPref], ["Error", st.err || "-"], ["Resolution", st.res], ["Bitrate", st.kbps + " kbps"], ["Dropped", st.dropped],
+  st.fps = st.fpsCount; st.fpsCount = 0; $("diag").dataset.g = st.maxGap; st.kbps = Math.round(st.bytes * 8 / 1000); st.bytes = 0;
+  $("diag").innerHTML = [["FPS", st.fps], ["Frames in", st.inFrames + " (key " + st.keys + ")"], ["Decoded", st.decoded], ["Decoder", (vdec ? vdec.state : "-") + " / " + hwPref], ["Error", st.err || "-"], ["Resolution", st.res], ["Bitrate", st.kbps + " kbps"], ["Dropped", st.dropped], ["Max gap", st.maxGap + " ms"],
     ["Codec", cfgCodec || "-"], ["Audio", st.audio], ["Decode queue", vdec ? vdec.decodeQueueSize : 0], ["Socket", ws ? ["connecting","open","closing","closed"][ws.readyState] : "-"],
     ["Last message", st.lastMsg]].map(([k, v]) => "<div><span>" + k + "</span>" + String(v).replace(/</g, "&lt;") + "</div>").join("");
+  st.maxGap = 0;
   // Video stuck waiting for a keyframe the PS4 will not resend: restart the stream (a new session always starts with one).
   if (connected && needKey && Date.now() - needKeyAt > 5000 && Date.now() - lastRecover > 10000 && ws && ws.readyState === 1) {
     lastRecover = Date.now(); st.lastMsg = "Recovering video..."; sendConnect();
