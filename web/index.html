@@ -23,6 +23,7 @@
   main { position: relative; display: grid; place-items: center; min-height: 0; padding: 12px; }
   canvas { max-width: 100%; max-height: 100%; background: #000; border-radius: 4px; aspect-ratio: 16/9; }
   main:fullscreen { background: #000; padding: 0; } main:fullscreen canvas { width: 100vw; height: 100vh; max-width: none; max-height: none; object-fit: contain; border-radius: 0; aspect-ratio: auto; }
+  #stats { position: absolute; right: 24px; top: 24px; background: rgba(20,23,28,.92); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; font: 13px/1.6 Consolas, monospace; display: none; white-space: pre; }
   #msg { position: absolute; color: var(--dim); text-align: center; max-width: 44ch; pointer-events: none; }
 </style>
 </head>
@@ -38,6 +39,7 @@
 </header>
 <main>
   <canvas id="cv" width="640" height="360"></canvas>
+  <div id="stats"></div>
   <div id="msg">Press Connect to start the stream.</div>
 </main>
 <dialog id="dlg">
@@ -56,7 +58,7 @@ const $ = id => document.getElementById(id);
 const cv = $("cv"), ctx2d = cv.getContext("2d", { alpha: false, desynchronized: true });
 let ws, vdec, adec, ac, nextAudio = 0, cfgCodec = "", cfgKey = "", sps = null, pps = null, hwPref = "prefer-software", needKey = true, needKeyAt = 0, connected = false, lastRecover = 0, vts = 0, ats = 0, audioFrameUs = 10000;
 const st = { fps: 0, fpsCount: 0, kbps: 0, bytes: 0, dropped: 0, res: "-", lastMsg: "", audio: "-", inFrames: 0, keys: 0, decoded: 0, err: "", maxGap: 0 };
-const frames = []; let lastOut = 0;
+const frames = []; let lastOut = 0; const tin = new Map(); const ms = { vGap: 0, aGap: 0, lat: 0, latN: 0, latMax: 0, lastV: 0, lastA: 0, vIn: 0, vOut: 0 };
 
 function setStatus(state, text) {
   $("status").textContent = text;
@@ -89,7 +91,7 @@ function makeAvcC(s, p) {
 function initVideo(codec, desc) {
   try { vdec && vdec.state !== "closed" && vdec.close(); } catch (e) {}
   vdec = new VideoDecoder({
-    output: f => { st.decoded++; frames.push(f); },
+    output: f => { st.decoded++; ms.vOut++; const t0 = tin.get(f.timestamp); if (t0 !== undefined) { tin.delete(f.timestamp); const l = performance.now() - t0; ms.lat += l; ms.latN++; ms.latMax = Math.max(ms.latMax, l); } frames.push(f); },
     error: e => {
       st.lastMsg = "video decoder: " + e.message; st.err = e.message;
       if (hwPref === "prefer-software" && st.decoded === 0) hwPref = "no-preference"; else if (st.decoded === 0) hwPref = "prefer-software";
@@ -134,6 +136,7 @@ function splitNals(u8) {  // Annex-B access unit -> array of NAL units (without 
 }
 const hex2 = n => n.toString(16).padStart(2, "0");
 function onVideo(u8) {
+  { const t = performance.now(); if (ms.lastV) ms.vGap = Math.max(ms.vGap, t - ms.lastV); ms.lastV = t; ms.vIn++; }
   st.bytes += u8.length; st.inFrames++;
   const slices = []; let key = false;
   for (const n of splitNals(u8)) {
@@ -153,11 +156,12 @@ function onVideo(u8) {
   let size = 0; for (const n of slices) size += 4 + n.length;
   const buf = new Uint8Array(size); let o = 0;
   for (const n of slices) { buf[o++] = n.length >>> 24; buf[o++] = (n.length >>> 16) & 255; buf[o++] = (n.length >>> 8) & 255; buf[o++] = n.length & 255; buf.set(n, o); o += n.length; }
-  try { vdec.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: vts, data: buf })); }
+  try { tin.set(vts, performance.now()); if (tin.size > 200) tin.clear(); vdec.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: vts, data: buf })); }
   catch (e) { st.lastMsg = "decode: " + e.message; needKey = true; needKeyAt = Date.now(); }
   vts += 33333;
 }
 function onAudio(u8) {
+  { const t = performance.now(); if (ms.lastA) ms.aGap = Math.max(ms.aGap, t - ms.lastA); ms.lastA = t; }
   if (!adec || adec.state === "closed") return;
   adec.decode(new EncodedAudioChunk({ type: "key", timestamp: ats, data: u8 })); ats += audioFrameUs;
 }
@@ -173,6 +177,10 @@ function draw() {
 }
 requestAnimationFrame(draw);
 setInterval(() => {
+  if ($("stats").style.display === "block") {
+    $("stats").textContent = "Video in/out per s : " + ms.vIn + " / " + ms.vOut + "\nVideo arrival gap max: " + Math.round(ms.vGap) + " ms\nAudio arrival gap max: " + Math.round(ms.aGap) + " ms\nDecode latency avg/max: " + (ms.latN ? Math.round(ms.lat / ms.latN) : 0) + " / " + Math.round(ms.latMax) + " ms\nDecoder: " + (vdec ? vdec.state : "-") + " / " + hwPref + "  queue " + (vdec ? vdec.decodeQueueSize : 0) + "\nShow queue: " + frames.length + "   Dropped: " + st.dropped + "\nError: " + (st.err || "-");
+  }
+  ms.vGap = ms.aGap = ms.lat = ms.latN = ms.latMax = ms.vIn = ms.vOut = 0;
   // Video stuck waiting for a keyframe the PS4 will not resend: restart the stream (a new session always starts with one).
   if (connected && needKey && Date.now() - needKeyAt > 5000 && Date.now() - lastRecover > 10000 && ws && ws.readyState === 1) {
     lastRecover = Date.now(); sendConnect();
@@ -193,7 +201,7 @@ function openSocket() {
 }
 function sendConnect() { ws.send(JSON.stringify({ cmd: "connect" })); }
 $("btnConn").onclick = () => {
-  if (!ac) ac = new AudioContext({ latencyHint: "interactive" });  // needs this click to start
+  if (!ac) ac = new AudioContext({ latencyHint: "interactive", sampleRate: 48000 });  // needs this click to start
   ac.resume(); nextAudio = 0; st.dropped = 0;
   sendConnect(); setStatus("connecting", "Connecting to PS4…");
 };
@@ -204,7 +212,7 @@ function toggleFull() {
 }
 $("btnFull").onclick = toggleFull;
 cv.ondblclick = toggleFull;
-document.addEventListener("keydown", e => { if ((e.key === "f" || e.key === "F") && !e.ctrlKey && !e.altKey && !/^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName) && !$("dlg").open) toggleFull(); });
+document.addEventListener("keydown", e => { if ((e.key === "d" || e.key === "D") && !/^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName)) { const x = $("stats"); x.style.display = x.style.display === "block" ? "none" : "block"; } if ((e.key === "f" || e.key === "F") && !e.ctrlKey && !e.altKey && !/^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName) && !$("dlg").open) toggleFull(); });
 $("btnSetup").onclick = () => $("dlg").showModal();
 $("fCancel").onclick = () => $("dlg").close();
 $("frm").onsubmit = e => {
