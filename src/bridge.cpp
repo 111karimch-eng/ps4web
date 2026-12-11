@@ -68,7 +68,7 @@ Bridge::~Bridge() { stop(); delete p; }
 void Bridge::setCallbacks(BridgeCallbacks cb) { p->cb = std::move(cb); }
 bool Bridge::running() const { return p->active; }
 
-bool Bridge::start(const std::string& host, const uint8_t registKey[16], const uint8_t morning[16], std::string& err, int resolution, int fps) {
+bool Bridge::start(const std::string& host, const uint8_t registKey[16], const uint8_t morning[16], std::string& err) {
   std::lock_guard<std::mutex> l(p->m);
   if (p->active) { err = "already running"; return false; }
   ChiakiConnectInfo ci;
@@ -77,11 +77,7 @@ bool Bridge::start(const std::string& host, const uint8_t registKey[16], const u
   ci.host = host.c_str();
   memcpy(ci.regist_key, registKey, 16);
   memcpy(ci.morning, morning, 16);
-  ChiakiVideoResolutionPreset resPreset = resolution >= 720 ? CHIAKI_VIDEO_RESOLUTION_PRESET_720p
-                                        : resolution >= 540 ? CHIAKI_VIDEO_RESOLUTION_PRESET_540p
-                                                            : CHIAKI_VIDEO_RESOLUTION_PRESET_360p;
-  ChiakiVideoFPSPreset fpsPreset = fps >= 60 ? CHIAKI_VIDEO_FPS_PRESET_60 : CHIAKI_VIDEO_FPS_PRESET_30;
-  chiaki_connect_video_profile_preset(&ci.video_profile, resPreset, fpsPreset);
+  chiaki_connect_video_profile_preset(&ci.video_profile, CHIAKI_VIDEO_RESOLUTION_PRESET_360p, CHIAKI_VIDEO_FPS_PRESET_30);
   ci.video_profile_auto_downgrade = true;
   ChiakiErrorCode e = chiaki_session_init(&p->session, &ci, &p->log);
   if (e != CHIAKI_ERR_SUCCESS) { err = std::string("session_init: ") + chiaki_error_string(e); return false; }
