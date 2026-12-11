@@ -24,6 +24,8 @@
   canvas { max-width: 100%; max-height: 100%; background: #000; border-radius: 4px; aspect-ratio: 16/9; }
   #diag { position: absolute; right: 24px; top: 24px; background: rgba(20,23,28,.92); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; font: 13px/1.6 Consolas, monospace; display: none; }
   #diag.show { display: block; } #diag span { color: var(--dim); display: inline-block; min-width: 11ch; }
+  main:fullscreen { background: #000; padding: 0; } main:fullscreen canvas { width: 100vw; height: 100vh; max-width: none; max-height: none; object-fit: contain; border-radius: 0; aspect-ratio: auto; }
+  header select { background: #1b1f27; color: inherit; border: 1px solid #333a46; border-radius: 6px; padding: 5px 6px; font: inherit; }
   #msg { position: absolute; color: var(--dim); text-align: center; max-width: 44ch; pointer-events: none; }
 </style>
 </head>
@@ -32,8 +34,11 @@
   <h1>PS4 Viewer</h1>
   <span id="dot"></span><span id="status">Starting…</span>
   <span class="spacer"></span>
+  <select id="selRes" title="Video quality"><option value="360">360p</option><option value="540">540p</option><option value="720">720p</option></select>
+  <select id="selFps" title="Frame rate"><option value="30">30 fps</option><option value="60">60 fps</option></select>
   <button id="btnSetup">Setup PS4</button>
   <button id="btnDiag" aria-pressed="false">Diagnostics</button>
+  <button id="btnFull" title="Fullscreen (F or double-click)">Fullscreen</button>
   <button id="btnDisc" disabled>Disconnect</button>
   <button id="btnConn" class="primary">Connect</button>
 </header>
@@ -56,14 +61,15 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const cv = $("cv"), ctx2d = cv.getContext("2d", { alpha: false, desynchronized: true });
-let ws, vdec, adec, ac, nextAudio = 0, cfgCodec = "", needKey = true, vts = 0, ats = 0, audioFrameUs = 10000;
-const st = { fps: 0, fpsCount: 0, kbps: 0, bytes: 0, dropped: 0, res: "-", lastMsg: "", audio: "-" };
+let ws, vdec, adec, ac, nextAudio = 0, cfgCodec = "", cfgKey = "", sps = null, pps = null, hwPref = "prefer-software", needKey = true, needKeyAt = 0, connected = false, lastRecover = 0, vts = 0, ats = 0, audioFrameUs = 10000;
+const st = { fps: 0, fpsCount: 0, kbps: 0, bytes: 0, dropped: 0, res: "-", lastMsg: "", audio: "-", inFrames: 0, keys: 0, decoded: 0, err: "" };
 let pending = null;
 
 function setStatus(state, text) {
   $("status").textContent = text;
   $("dot").style.background = state === "connected" ? "var(--ok)" : state === "error" ? "var(--bad)" : state === "connecting" ? "var(--warn)" : "var(--dim)";
   $("btnConn").disabled = state === "connecting" || state === "connected";
+  $("selRes").disabled = $("selFps").disabled = state === "connecting" || state === "connected";
   $("btnDisc").disabled = !(state === "connecting" || state === "connected");
   $("msg").style.display = state === "connected" ? "none" : "block";
   if (state !== "connected") $("msg").textContent = text;
@@ -77,15 +83,29 @@ if (!("VideoDecoder" in window) || !("AudioDecoder" in window)) {
 function resetDecoders() {
   try { vdec && vdec.state !== "closed" && vdec.close(); } catch (e) {}
   try { adec && adec.state !== "closed" && adec.close(); } catch (e) {}
-  vdec = adec = null; cfgCodec = ""; needKey = true; vts = ats = 0;
+  vdec = adec = null; cfgCodec = ""; cfgKey = ""; sps = pps = null; needKey = true; needKeyAt = Date.now(); vts = ats = 0;
+  st.inFrames = st.keys = st.decoded = 0;
 }
-function initVideo(codec) {
+// Build the "avcC" decoder description from the SPS/PPS the PS4 sends (works on every Chromium browser).
+function makeAvcC(s, p) {
+  const a = new Uint8Array(11 + s.length + p.length); let o = 0;
+  a[o++] = 1; a[o++] = s[1]; a[o++] = s[2]; a[o++] = s[3]; a[o++] = 0xFF; a[o++] = 0xE1;
+  a[o++] = s.length >> 8; a[o++] = s.length & 255; a.set(s, o); o += s.length;
+  a[o++] = 1; a[o++] = p.length >> 8; a[o++] = p.length & 255; a.set(p, o);
+  return a;
+}
+function initVideo(codec, desc) {
+  try { vdec && vdec.state !== "closed" && vdec.close(); } catch (e) {}
   vdec = new VideoDecoder({
-    output: f => { if (pending) { pending.close(); st.dropped++; } pending = f; st.fpsCount++; },
-    error: e => { st.lastMsg = "video decoder: " + e.message; needKey = true; cfgCodec = ""; }
+    output: f => { st.decoded++; if (pending) { pending.close(); st.dropped++; } pending = f; st.fpsCount++; },
+    error: e => {
+      st.lastMsg = "video decoder: " + e.message; st.err = e.message;
+      if (hwPref === "prefer-software" && st.decoded === 0) hwPref = "no-preference"; else if (st.decoded === 0) hwPref = "prefer-software";
+      cfgKey = ""; needKey = true; needKeyAt = Date.now();   // reconfigure on the next SPS/PPS
+    }
   });
-  vdec.configure({ codec, optimizeForLatency: true, hardwareAcceleration: "no-preference" });
-  cfgCodec = codec;
+  vdec.configure({ codec, description: desc, optimizeForLatency: true, hardwareAcceleration: hwPref });
+  cfgCodec = codec; needKey = true; needKeyAt = Date.now();
 }
 function initAudio(ch, rate) {
   adec = new AudioDecoder({ output: playAudio, error: e => { st.lastMsg = "audio decoder: " + e.message; } });
@@ -103,24 +123,41 @@ function playAudio(ad) {
   src.start(nextAudio); nextAudio += buf.duration;
 }
 
-function scanNals(u8) {  // find Annex-B NAL types
-  const out = [];
-  for (let i = 0; i + 3 < u8.length; i++)
-    if (u8[i] === 0 && u8[i + 1] === 0 && u8[i + 2] === 1) { out.push({ type: u8[i + 3] & 31, at: i + 3 }); i += 2; }
+function splitNals(u8) {  // Annex-B access unit -> array of NAL units (without start codes)
+  const out = []; let start = -1;
+  for (let i = 0; i + 2 < u8.length; i++) {
+    if (u8[i] === 0 && u8[i + 1] === 0 && u8[i + 2] === 1) {
+      if (start >= 0) { let e = i; while (e > start && u8[e - 1] === 0) e--; out.push(u8.subarray(start, e)); }
+      start = i + 3; i += 2;
+    }
+  }
+  if (start >= 0) out.push(u8.subarray(start));
   return out;
 }
 const hex2 = n => n.toString(16).padStart(2, "0");
 function onVideo(u8) {
-  st.bytes += u8.length;
-  const nals = scanNals(u8), sps = nals.find(n => n.type === 7), key = nals.some(n => n.type === 5);
-  if (!vdec || vdec.state === "closed") {
-    if (!sps) return;
-    initVideo("avc1." + hex2(u8[sps.at + 1]) + hex2(u8[sps.at + 2]) + hex2(u8[sps.at + 3]));
+  st.bytes += u8.length; st.inFrames++;
+  const slices = []; let key = false;
+  for (const n of splitNals(u8)) {
+    const t = n[0] & 31;
+    if (t === 7) sps = n.slice(); else if (t === 8) pps = n.slice();   // remembered even if they arrive alone
+    else if (t === 5) { key = true; slices.push(n); } else if (t === 1) slices.push(n);
   }
+  if (key) st.keys++;
+  if (!sps || !pps) return;
+  const k = hex2(sps.length) + Array.from(sps).join(",") + "|" + Array.from(pps).join(",");
+  if (!vdec || vdec.state === "closed" || k !== cfgKey) {
+    cfgKey = k; initVideo("avc1." + hex2(sps[1]) + hex2(sps[2]) + hex2(sps[3]), makeAvcC(sps, pps));
+  }
+  if (!slices.length) return;
   if (needKey) { if (!key) return; needKey = false; }
-  if (vdec.decodeQueueSize > 8) { needKey = true; st.dropped++; return; }  // decoder behind: skip to next keyframe
-  vdec.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: vts, data: u8 }));
-  vts += 33333;
+  if (vdec.decodeQueueSize > 30) { needKey = true; needKeyAt = Date.now(); st.dropped++; return; }  // decoder far behind
+  let size = 0; for (const n of slices) size += 4 + n.length;
+  const buf = new Uint8Array(size); let o = 0;
+  for (const n of slices) { buf[o++] = n.length >>> 24; buf[o++] = (n.length >>> 16) & 255; buf[o++] = (n.length >>> 8) & 255; buf[o++] = n.length & 255; buf.set(n, o); o += n.length; }
+  try { vdec.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: vts, data: buf })); }
+  catch (e) { st.lastMsg = "decode: " + e.message; needKey = true; needKeyAt = Date.now(); }
+  vts += Math.round(1e6 / +$("selFps").value);
 }
 function onAudio(u8) {
   if (!adec || adec.state === "closed") return;
@@ -138,9 +175,13 @@ function draw() {
 requestAnimationFrame(draw);
 setInterval(() => {
   st.fps = st.fpsCount; st.fpsCount = 0; st.kbps = Math.round(st.bytes * 8 / 1000); st.bytes = 0;
-  $("diag").innerHTML = [["FPS", st.fps], ["Resolution", st.res], ["Bitrate", st.kbps + " kbps"], ["Dropped", st.dropped],
+  $("diag").innerHTML = [["FPS", st.fps], ["Frames in", st.inFrames + " (key " + st.keys + ")"], ["Decoded", st.decoded], ["Decoder", (vdec ? vdec.state : "-") + " / " + hwPref], ["Error", st.err || "-"], ["Resolution", st.res], ["Bitrate", st.kbps + " kbps"], ["Dropped", st.dropped],
     ["Codec", cfgCodec || "-"], ["Audio", st.audio], ["Decode queue", vdec ? vdec.decodeQueueSize : 0], ["Socket", ws ? ["connecting","open","closing","closed"][ws.readyState] : "-"],
     ["Last message", st.lastMsg]].map(([k, v]) => "<div><span>" + k + "</span>" + String(v).replace(/</g, "&lt;") + "</div>").join("");
+  // Video stuck waiting for a keyframe the PS4 will not resend: restart the stream (a new session always starts with one).
+  if (connected && needKey && Date.now() - needKeyAt > 5000 && Date.now() - lastRecover > 10000 && ws && ws.readyState === 1) {
+    lastRecover = Date.now(); st.lastMsg = "Recovering video..."; sendConnect();
+  }
 }, 1000);
 
 function openSocket() {
@@ -148,20 +189,33 @@ function openSocket() {
   ws.onopen = () => { setStatus("idle", "Ready"); clearInterval(window.__ka); window.__ka = setInterval(() => { if (ws.readyState === 1) ws.send("{\"cmd\":\"ping\"}"); }, 10000); };
   ws.onclose = () => { setStatus("error", "Server connection lost. Retrying…"); setTimeout(openSocket, 1500); };
   ws.onmessage = ev => {
-    if (typeof ev.data === "string") { const m = JSON.parse(ev.data); if (m.t === "state") { if (m.state === "connecting") { resetDecoders(); } setStatus(m.state, m.msg); } return; }
+    if (typeof ev.data === "string") { const m = JSON.parse(ev.data); if (m.t === "state") { connected = m.state === "connected"; if (m.state === "connecting") { resetDecoders(); } setStatus(m.state, m.msg); if (connected) needKeyAt = Date.now(); } return; }
     const u8 = new Uint8Array(ev.data), body = u8.subarray(1);
     if (u8[0] === 1) onVideo(body);
     else if (u8[0] === 2) { const ch = u8[1], rate = (u8[2] << 16) | (u8[3] << 8) | u8[4], fs = (u8[5] << 8) | u8[6]; audioFrameUs = Math.round(fs * 1e6 / rate); if (adec) try { adec.close(); } catch (e) {} initAudio(ch, rate); }
     else if (u8[0] === 3) onAudio(body);
   };
 }
+function sendConnect() {
+  try { localStorage.setItem("ps4q", $("selRes").value + "," + $("selFps").value); } catch (e) {}
+  hwPref = +$("selRes").value >= 720 || +$("selFps").value >= 60 ? "no-preference" : "prefer-software";
+  ws.send(JSON.stringify({ cmd: "connect", res: +$("selRes").value, fps: +$("selFps").value }));
+}
+try { const q = (localStorage.getItem("ps4q") || "").split(","); if (q[0]) $("selRes").value = q[0]; if (q[1]) $("selFps").value = q[1]; } catch (e) {}
 $("btnConn").onclick = () => {
   if (!ac) ac = new AudioContext({ latencyHint: "interactive" });  // needs this click to start
   ac.resume(); nextAudio = 0; st.dropped = 0;
-  ws.send(JSON.stringify({ cmd: "connect" })); setStatus("connecting", "Connecting to PS4…");
+  sendConnect(); setStatus("connecting", "Connecting to PS4…");
 };
 $("btnDisc").onclick = () => ws.send(JSON.stringify({ cmd: "disconnect" }));
 $("btnDiag").onclick = e => { const on = $("diag").classList.toggle("show"); e.currentTarget.setAttribute("aria-pressed", on); };
+function toggleFull() {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.querySelector("main").requestFullscreen().catch(e => { st.lastMsg = "fullscreen: " + e.message; });
+}
+$("btnFull").onclick = toggleFull;
+cv.ondblclick = toggleFull;
+document.addEventListener("keydown", e => { if ((e.key === "f" || e.key === "F") && !e.ctrlKey && !e.altKey && !/^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName) && !$("dlg").open) toggleFull(); });
 $("btnSetup").onclick = () => $("dlg").showModal();
 $("fCancel").onclick = () => $("dlg").close();
 $("frm").onsubmit = e => {
