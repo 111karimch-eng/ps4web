@@ -17,7 +17,8 @@ class Bridge {
   Bridge();
   ~Bridge();
   void setCallbacks(BridgeCallbacks cb);
-  bool start(const std::string& host, const uint8_t registKey[16], const uint8_t morning[16], std::string& err);
+  bool start(const std::string& host, const uint8_t registKey[16], const uint8_t morning[16], std::string& err,
+             int resolution = 360, int fps = 30);  // resolution: 360/540/720, fps: 30/60
   void stop();
   bool running() const;
   // One-time pairing with the PS4 using the PIN from Settings > Remote Play > Add Device.

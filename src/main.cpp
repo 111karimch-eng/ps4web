@@ -39,7 +39,7 @@ static void pauseOnError() {
   printf("\nPress Enter to close..."); fflush(stdout); getchar();
 #endif
 }
-static const size_t kMaxQueue = 24;  // ~0.8 s of video at 30 fps; beyond that we drop to the next keyframe
+static const size_t kMaxQueue = 48;  // ~0.8 s of video at 60 fps; beyond that we drop to the next keyframe
 
 // ---------------- config (registration keys), encrypted with Windows DPAPI ----------------
 static std::string configPath() {
@@ -162,6 +162,11 @@ static std::string jsonStr(const std::string& s, const std::string& key) {  // m
   size_t k = s.find("\"" + key + "\":\""); if (k == std::string::npos) return "";
   k += key.size() + 4; size_t e = s.find('"', k); return e == std::string::npos ? "" : s.substr(k, e - k);
 }
+static int jsonInt(const std::string& s, const std::string& key, int def) {  // minimal {"key":123} reader
+  size_t k = s.find("\"" + key + "\":"); if (k == std::string::npos) return def;
+  k += key.size() + 3; while (k < s.size() && s[k] == ' ') k++;
+  int v = atoi(s.c_str() + k); return v > 0 ? v : def;
+}
 static void handleCommand(const std::string& cmd) {
   std::thread([cmd] { try {
     if (cmd.find("\"register\"") != std::string::npos) {
@@ -179,8 +184,11 @@ static void handleCommand(const std::string& cmd) {
       if (!gCfg.valid) { sendState("error", "No PS4 registered yet. Run: ps4web register <ip> <pin> <accountId>"); return; }
       if (gBridge->running()) gBridge->stop();
       { std::lock_guard<std::mutex> l(gQm); gWaitKey = false; }
-      std::string err; logf("Starting stream from %s", gCfg.host.c_str());
-      if (!gBridge->start(gCfg.host, gCfg.key, gCfg.morning, err)) { logf("Start failed: %s", err.c_str()); sendState("error", err); }
+      int res = jsonInt(cmd, "res", 360), fps = jsonInt(cmd, "fps", 30);
+      if (res != 360 && res != 540 && res != 720) res = 360;
+      if (fps != 30 && fps != 60) fps = 30;
+      std::string err; logf("Starting stream from %s (%dp, %d fps)", gCfg.host.c_str(), res, fps);
+      if (!gBridge->start(gCfg.host, gCfg.key, gCfg.morning, err, res, fps)) { logf("Start failed: %s", err.c_str()); sendState("error", err); }
     } else if (cmd.find("\"disconnect\"") != std::string::npos) {
       gBridge->stop(); sendState("disconnected", "Disconnected");
     }
