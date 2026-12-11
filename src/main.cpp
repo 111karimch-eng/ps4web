@@ -248,7 +248,7 @@ int main(int argc, char** argv) {
 
   mg_init_library(0);
   std::string root = exeDir() + "/web", port = "127.0.0.1:" + std::to_string(kPort);  // localhost only
-  const char* opts[] = {"document_root", root.c_str(), "listening_ports", port.c_str(), "num_threads", "4", "websocket_timeout_ms", "3600000", "enable_directory_listing", "no", nullptr};
+  const char* opts[] = {"document_root", root.c_str(), "listening_ports", port.c_str(), "num_threads", "4", "tcp_nodelay", "1", "websocket_timeout_ms", "3600000", "enable_directory_listing", "no", nullptr};
   mg_context* ctx = mg_start(nullptr, nullptr, opts);
   if (!ctx) { logf("Cannot start web server on %s (port in use? is another ps4web running?)", port.c_str()); pauseOnError(); return 1; }
   mg_set_websocket_handler(ctx, "/ws", wsConnect, wsReady, wsData, wsClose, nullptr);
